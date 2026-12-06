@@ -1,7 +1,8 @@
 import "dotenv/config";
 import { ethers } from "ethers";
 import { logger } from "./logger";
-import { CONFIG, AAVE_POOL, AAVE_POOL_ABI, PROFILE } from "./config";
+import { CONFIG, AAVE_POOL, AAVE_POOL_ABI, LIQUIDATOR_ABI, PROFILE, UNISWAP_ROUTER } from "./config";
+import { publicTxFees } from "./fees";
 import { PositionTracker } from "./positions";
 import { AaveOracle } from "./oracle";
 import { Evaluator } from "./evaluator";
@@ -30,10 +31,20 @@ process.on("uncaughtException", e => {
 process.on("unhandledRejection", r => logger.error(`Rejection: ${r}`));
 
 async function main(): Promise<void> {
+  const priorityWei = Math.round(CONFIG.priorityFeeGwei * 1e9);
+  const maxFeeWei = Math.round(CONFIG.maxGasGwei * 1e9);
+  if (!Number.isSafeInteger(priorityWei) || priorityWei < 0 ||
+      !Number.isSafeInteger(maxFeeWei) || maxFeeWei <= priorityWei) {
+    throw new Error("Require 0 <= PRIORITY_FEE_GWEI < MAX_GAS_GWEI");
+  }
+  if (!CONFIG.dryRun && (!CONFIG.privateKey || !ethers.isAddress(CONFIG.contractAddress))) {
+    throw new Error("DRY_RUN=false requires PRIVATE_KEY and a valid CONTRACT_ADDRESS");
+  }
+
   logger.info("═══════════════════════════════════════════════════════════");
   logger.info(` Aave V3 Liquidation Bot — ${PROFILE.name} `);
   logger.info("═══════════════════════════════════════════════════════════");
-  logger.info(`Contract   : ${CONFIG.contractAddress}`);
+  logger.info(CONFIG.dryRun ? "Execution  : DRY RUN (estimates only)" : `Contract   : ${CONFIG.contractAddress}`);
   logger.info(`Min profit : $${CONFIG.minProfitUsd}`);
   logger.info(CONFIG.sweepEnabled
     ? `Batch size : ${CONFIG.positionsPerCycle} positions/cycle`
@@ -104,23 +115,26 @@ async function main(): Promise<void> {
   // block-to-block, no need to fetch it fresh every cycle.
   let cachedFeeData:   ethers.FeeData | null = null;
   let cachedFeeDataTs = 0;
-  const FEE_CACHE_MS  = 3_000;
+  const FEE_CACHE_MS = 3_000;
+  const FEE_MAX_AGE_MS = 15_000;
 
   // Hot-path HTTP endpoint (own rate limiter). Assigned at startup; fee reads
   // prefer it over the WebSocket, which is torn down on every reconnect.
   let hotProviderRef: ethers.JsonRpcProvider | null = null;
 
-  async function getFeeDataCached(force = false): Promise<ethers.FeeData> {
-    if (!force && cachedFeeData && Date.now() - cachedFeeDataTs < FEE_CACHE_MS) return cachedFeeData;
+  function getPublicFees() {
+    if (!cachedFeeData || Date.now() - cachedFeeDataTs >= FEE_MAX_AGE_MS) return null;
+    return publicTxFees(cachedFeeData, BigInt(priorityWei), BigInt(maxFeeWei));
+  }
+
+  async function refreshFeeData(force = false): Promise<void> {
+    if (!force && cachedFeeData && Date.now() - cachedFeeDataTs < FEE_CACHE_MS) return;
     try {
       cachedFeeData   = await (hotProviderRef ?? provider).getFeeData();
       cachedFeeDataTs = Date.now();
     } catch (e: any) {
-      // On provider destroyed, serve stale cached value rather than hanging/throwing
-      if (!cachedFeeData) throw e;  // no stale — let cycle catch handle it
-      // else return stale silently
+      logger.debug(`Fee data refresh failed: ${e?.shortMessage ?? e?.message ?? e}`);
     }
-    return cachedFeeData!;
   }
 
   // Backpressure handle for the shared read provider's rate limiter. Assigned
@@ -191,7 +205,8 @@ async function main(): Promise<void> {
     logger.info(
       `📊 uptime=${upMin}m | cycles=${cycles} | liquidatable=${liquidatable} | ` +
       `landed=${executor?.results.confirmed ?? 0} reverted=${executor?.results.reverted ?? 0} ` +
-      `timeout=${executor?.results.timedOut ?? 0} | profit=$${(executor?.results.realizedProfitUsd ?? 0).toFixed(2)} ` +
+      `timeout=${executor?.results.timedOut ?? 0} | grossProfit=$${(executor?.results.realizedProfitUsd ?? 0).toFixed(2)} ` +
+      (CONFIG.dryRun ? `paper=${executor?.results.paperCandidates ?? 0} ` : "") +
       `gas=${(executor?.results.gasSpentEth ?? 0).toFixed(5)}${PROFILE.nativeSymbol} | ` +
       `watching=${tracker?.size ?? 0} dormant=${tracker?.dormantSize ?? 0}` +
       (cov ? ` model=${cov.modelled}/${cov.total}` : "") +
@@ -510,14 +525,13 @@ async function main(): Promise<void> {
 
       let allPrices: Map<string, bigint>;
       let ethPriceUsd: number;
-      let feeData: ethers.FeeData;
       let priceResult: { prices: Map<string, bigint>; droppedAssets: Set<string> };
 
       if (bgPrices) {
         // Fast path: use background-cached prices, only fetch feeData + ETH price
-        [feeData, ethPriceUsd] = await Promise.all([
-          getFeeDataCached(),
+        [ethPriceUsd] = await Promise.all([
           evaluator.getEthPrice(),
+          refreshFeeData(),
         ]);
         allPrices = bgPrices.prices;
         // Wake dormant on price drops found by background prefetch
@@ -526,17 +540,21 @@ async function main(): Promise<void> {
         }
       } else {
         // Slow path: no fresh background cache, fetch everything in cycle
-        [feeData, priceResult, ethPriceUsd] = await Promise.all([
-          getFeeDataCached(),
+        [priceResult, ethPriceUsd] = await Promise.all([
           oracle.prefetchAllPricesWithDropDetection(),
           evaluator.getEthPrice(),
+          refreshFeeData(),
         ]);
         allPrices = priceResult.prices;
         if (priceResult.droppedAssets.size > 0) {
           tracker.wakeByCollateralAssets(priceResult.droppedAssets);
         }
       }
-      const gasPrice = feeData.maxFeePerGas ?? feeData.gasPrice ?? 100_000_000n;
+      const fees = getPublicFees();
+      if (!fees) {
+        logger.debug("Sweep: fee data is stale, unavailable, or above MAX_GAS_GWEI");
+        return;
+      }
 
       const MIN_DEBT_USD = 10;
       let skippedTooSmall = 0, skippedNoBreakdown = 0,
@@ -628,7 +646,7 @@ async function main(): Promise<void> {
       const stopEval = metrics.startTimer("cyc.evaluate");
       const evalResults: PromiseSettledResult<any>[] = await Promise.allSettled(
         evalInputs.map(({ pos, collaterals, debts }) =>
-          evaluator.evaluate(pos, collaterals, debts, gasPrice, allPrices, ethPriceUsd)
+          evaluator.evaluate(pos, collaterals, debts, fees.gasPrice, allPrices, ethPriceUsd)
         )
       );
       stopEval();
@@ -703,9 +721,7 @@ async function main(): Promise<void> {
 
         // Fire-and-forget — don't await, so the cycle loop continues watching
         // for more opportunities while this tx is in-flight.
-        // Bug #1 fix: pass block number and feeData for recentlyExecuted check
-        // and to avoid redundant getFeeData call (Opt #21).
-        executor.execute(opp, bn, feeData).then(receipt => {
+        executor.execute(opp, fees).then(receipt => {
           if (receipt?.status === 1) {
             logger.info(`  ✅ ${receipt.hash}`);
             lastEvaluatedHF.delete(pos.address);
@@ -791,16 +807,20 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const wallet = new ethers.Wallet(CONFIG.privateKey, provider);
-
-  const ethBal = await httpProvider.getBalance(wallet.address); // FIX: reuse existing provider, don't leak a new one
-  logger.info(`Wallet: ${wallet.address} | ${PROFILE.nativeSymbol}: ${ethers.formatEther(ethBal)}`);
-
-  // No balance threshold is checked here: any constant would be a guess about a
-  // number the node already enforces when it validates a transaction. The only
-  // case worth flagging is a completely empty wallet.
-  if (ethBal === 0n) {
-    logger.warn(`Wallet holds no ${PROFILE.nativeSymbol} — the executor will refuse every submission until it is funded.`);
+  const wallet = CONFIG.dryRun
+    ? new ethers.VoidSigner(ethers.ZeroAddress, provider)
+    : new ethers.Wallet(CONFIG.privateKey, provider);
+  if (!CONFIG.dryRun) {
+    const liquidator = new ethers.Contract(CONFIG.contractAddress, LIQUIDATOR_ABI, httpProvider);
+    const [owner, pool, router, ethBal] = await Promise.all([
+      liquidator.owner(), liquidator.AAVE_POOL(), liquidator.SWAP_ROUTER(), httpProvider.getBalance(wallet.address),
+    ]);
+    if (owner !== wallet.address || pool.toLowerCase() !== AAVE_POOL.toLowerCase() ||
+        router.toLowerCase() !== UNISWAP_ROUTER.toLowerCase()) {
+      throw new Error("CONTRACT_ADDRESS owner, Aave pool, or swap router does not match the live configuration");
+    }
+    logger.info(`Wallet: ${wallet.address} | ${PROFILE.nativeSymbol}: ${ethers.formatEther(ethBal)}`);
+    if (ethBal === 0n) logger.warn(`Wallet holds no ${PROFILE.nativeSymbol} for gas`);
   }
 
   // PositionTracker/AaveOracle/Evaluator do only reads (multicall, price fetches) —
@@ -821,7 +841,7 @@ async function main(): Promise<void> {
   evaluator = new Evaluator(oracle, getReadProvider, reserveRegistry);
   // httpProvider doubles as a broadcast + receipt-polling endpoint so a WS
   // reconnect can't strand an in-flight liquidation.
-  executor  = new Executor(wallet, CONFIG.contractAddress, httpProvider);
+  executor  = new Executor(wallet, CONFIG.dryRun ? ethers.ZeroAddress : CONFIG.contractAddress, httpProvider);
   executor.setPriceSource(a => oracle.peekPrice(a));
   // Raise the profit floor as the recent revert rate climbs.
   evaluator.setMinProfitSource(() => executor.effectiveMinProfitUsd());
@@ -842,24 +862,12 @@ async function main(): Promise<void> {
   // Competitor-liquidation awareness: when someone else's LiquidationCall is
   // seen for a tracked borrower, mark it so the executor skips accurately.
   tracker.onExternalLiquidation = (borrower: string) => executor.noteExternalLiquidation(borrower);
-  tracker.ownLiquidator = CONFIG.contractAddress.toLowerCase();
-  // Lets trigger-path executions reuse the cycle's fee data instead of paying
-  // for a getFeeData round-trip before signing.
-  //
-  // The cache is refreshed by its own timer. It used to be filled only inside
-  // runCycle, and only once a cycle had found a liquidatable candidate — so the
-  // trigger always priced gas at the 0.1 gwei fallback, and every fire paid a
-  // getFeeData round-trip before it could sign. In trigger-only mode no cycle
-  // runs at all.
-  // getFeeData is three requests; 5s is plenty on Arbitrum and keeps this ~0.6 req/s.
+  tracker.ownLiquidator = CONFIG.dryRun ? ethers.ZeroAddress : CONFIG.contractAddress.toLowerCase();
+  // Refresh automatically even when the polling sweep is disabled.
   const FEE_REFRESH_MS = 5_000;
-  const FEE_SOURCE_MAX_AGE_MS = 15_000;
-  executor.setFeeDataSource(() =>
-    cachedFeeData && Date.now() - cachedFeeDataTs < FEE_SOURCE_MAX_AGE_MS ? cachedFeeData : null
-  );
-  getFeeDataCached(true).catch(() => { /* retried by the timer */ });
+  void refreshFeeData(true);
   setInterval(() => {
-    if (!shuttingDown) getFeeDataCached(true).catch(() => { /* keep serving the last value */ });
+    if (!shuttingDown) void refreshFeeData(true);
   }, FEE_REFRESH_MS);
 
   // Event-driven trigger engine — fires liquidations directly on Chainlink feed
@@ -872,7 +880,7 @@ async function main(): Promise<void> {
     oracle,
     evaluator,
     executor,
-    () => cachedFeeData?.maxFeePerGas ?? cachedFeeData?.gasPrice ?? 100_000_000n,
+    getPublicFees,
     () => ready && !pruning && !reconnecting && !shuttingDown,
     getProvider,      // WS — log subscriptions only
     getReadProvider,  // HTTP — feed resolution and price reads
@@ -880,6 +888,9 @@ async function main(): Promise<void> {
 
   const { skipPrune } = await tracker.seed();
   logger.info(`Seed complete — watching ${tracker.size} positions`);
+  if (tracker.size === 0) {
+    logger.warn("Borrower seed is empty. Existing positions may be missed. Set BLOCKSCOUT_API_KEY or THEGRAPH_API_KEY, or use an RPC with historical logs.");
+  }
 
   // Startup prune — runs in background, block loop paused until complete.
   // Skipped when seed came from the positions query (balance_gt: 0 guarantees live debt).

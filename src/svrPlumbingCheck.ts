@@ -61,7 +61,7 @@ async function main(): Promise<void> {
   };
 
   const t: any = new TriggerEngine(
-    tracker, oracle, evaluator, {} as any, () => 1n, () => true, () => null as any, () => null as any,
+    tracker, oracle, evaluator, {} as any, () => null, () => true, () => null as any, () => null as any,
   );
   t.feeds = new Map([[FEED, new Set([WETH])], [UNANCHORED_FEED, new Set([USDC])]]);
   t.lastAnswers.set(FEED, PRICE);

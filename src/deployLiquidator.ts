@@ -5,8 +5,7 @@
 //   CHAIN=base npm run deploy-liquidator -- --compile   only build artifacts/ (no RPC, no key)
 //
 // Needs RPC_URL and PRIVATE_KEY (the deployer becomes the contract's owner).
-// Deliberately does not import config.ts: that module also demands CONTRACT_ADDRESS,
-// which is exactly what this script produces.
+import "dotenv/config";
 import * as fs from "fs";
 import * as path from "path";
 import { ethers } from "ethers";

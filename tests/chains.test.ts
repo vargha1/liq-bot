@@ -69,10 +69,23 @@ test("heuristic route goes through WETH for an LST and is direct for USDC pairs"
   assert.equal(hopsFromPath(stable), 1);
 });
 
-test("an implausible gas price is capped at the chain limit", async () => {
-  const { sanitizeGasPrice } = await import("../src/evaluator");
-  assert.equal(sanitizeGasPrice(5_000_000n), 5_000_000n);
-  assert.equal(sanitizeGasPrice(50_000_000_000n), 2_000_000_000n);
+test("public fees use the configured tip and reject fees above the cap", async () => {
+  const { publicTxFees } = await import("../src/fees");
+  const dynamic = new ethers.FeeData(20n, 45n, 5n);
+  assert.deepEqual(publicTxFees(dynamic, 15n, 60n), {
+    gasPrice: 55n,
+    overrides: { maxFeePerGas: 55n, maxPriorityFeePerGas: 15n },
+  });
+  assert.deepEqual(publicTxFees(dynamic, 0n, 60n), {
+    gasPrice: 40n,
+    overrides: { maxFeePerGas: 40n, maxPriorityFeePerGas: 0n },
+  });
+  assert.equal(publicTxFees(dynamic, 15n, 50n), null);
+  assert.equal(publicTxFees(new ethers.FeeData(null, null, null), 0n, 60n), null);
+  assert.deepEqual(publicTxFees(new ethers.FeeData(20n, null, null), 15n, 60n), {
+    gasPrice: 20n,
+    overrides: { gasPrice: 20n },
+  });
 });
 
 test("OP-stack L1 fee is derived from the oracle's per-byte slope", async () => {

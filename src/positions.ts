@@ -5,7 +5,7 @@ import * as path from "path";
 import { logger } from "./logger";
 import {
   AAVE_POOL, AAVE_DATA_PROVIDER, UI_POOL_DATA_PROVIDER, POOL_ADDRESSES_PROVIDER,
-  MULTICALL3, AAVE_SUBGRAPH_URL, EXPLORER_API, AAVE_ORACLE, ORACLE_ABI,
+  MULTICALL3, AAVE_SUBGRAPH_URL, EXPLORER_API, BLOCKSCOUT_API_KEY, AAVE_ORACLE, ORACLE_ABI,
   AAVE_POOL_ABI, ATOKEN_ABI, DATA_PROVIDER_ABI, UI_POOL_DATA_PROVIDER_ABI, MULTICALL3_ABI, RESERVES, RESERVE_BY_ADDRESS,
   CONFIG, AAVE_DEPLOY_BLOCK, PROFILE,
 } from "./config";
@@ -1094,6 +1094,7 @@ export class PositionTracker {
   // scaled-balance imprecision of the explorer figure.
   private async seedFromExplorer(): Promise<number> {
     logger.info(`Seeding borrowers from ${EXPLORER_API} (debt-token holders)…`);
+    const apiKey = EXPLORER_API.startsWith("https://api.blockscout.com/") ? BLOCKSCOUT_API_KEY : undefined;
     const reserves = this.reserves.all().filter(r => r.variableDebtTokenAddress);
     if (reserves.length === 0) return 0;
 
@@ -1119,7 +1120,7 @@ export class PositionTracker {
       const minRaw = (FLOOR_USD8 * 10n ** BigInt(r.decimals)) / price;
       try {
         const { holders, pages, complete, error, lastRaw } = await fetchDebtHolders({
-          apiBase: EXPLORER_API, token: r.variableDebtTokenAddress, symbol: r.symbol, minRaw, deadlineMs,
+          apiBase: EXPLORER_API, apiKey, token: r.variableDebtTokenAddress, symbol: r.symbol, minRaw, deadlineMs,
         });
         for (const h of holders) this.upsert(h, "explorer");
         // How deep an incomplete walk got, in USD, so the gap is visible: everything

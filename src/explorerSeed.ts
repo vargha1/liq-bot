@@ -21,6 +21,7 @@ export interface HolderPage {
 
 export interface FetchHoldersOptions {
   apiBase:    string;
+  apiKey?:     string;
   token:      string;       // variable debt token address
   symbol:     string;       // for logging
   minRaw:     bigint;       // stop once a holder's balance falls below this (raw token units)
@@ -39,11 +40,13 @@ async function httpGetPage(url: string): Promise<HolderPage> {
   return r.data as HolderPage;
 }
 
-function pageUrl(base: string, token: string, next?: Record<string, string | number> | null): string {
+function pageUrl(base: string, token: string, apiKey?: string, next?: Record<string, string | number> | null): string {
   const root = `${base.replace(/\/+$/, "")}/api/v2/tokens/${token}/holders`;
-  if (!next) return root;
-  const q = Object.entries(next).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
-  return `${root}?${q}`;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(next ?? {})) params.set(key, String(value));
+  if (apiKey) params.set("apikey", apiKey);
+  const query = params.toString();
+  return query ? `${root}?${query}` : root;
 }
 
 // Retry transient failures (429 rate limit, 5xx, network) with backoff, honouring
@@ -96,7 +99,7 @@ export async function fetchDebtHolders(opts: FetchHoldersOptions): Promise<Fetch
     if (opts.deadlineMs !== undefined && Date.now() > opts.deadlineMs) break;
     let page: HolderPage;
     try {
-      const r = await getWithRetry(pageUrl(opts.apiBase, opts.token, next), get, sleep);
+      const r = await getWithRetry(pageUrl(opts.apiBase, opts.token, opts.apiKey, next), get, sleep);
       page = r.page;
       // Adaptive pacing: back off hard when throttled, ease back slowly otherwise.
       pause = r.throttled ? Math.min(3_000, pause * 2) : Math.max(basePause, Math.floor(pause * 0.9));

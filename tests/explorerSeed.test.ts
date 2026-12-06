@@ -42,6 +42,23 @@ test("a list that ends before the floor is complete", async () => {
   assert.equal(r.complete, true);
 });
 
+test("the hosted Blockscout key is sent on the first and subsequent pages", async () => {
+  const { fetchDebtHolders } = await import("../src/explorerSeed");
+  const requests: URL[] = [];
+  await fetchDebtHolders({
+    apiBase: "https://api.blockscout.com/8453", apiKey: "test+key", token: "0xDebt",
+    symbol: "T", minRaw: 1n, sleep: noSleep,
+    getPage: async url => {
+      requests.push(new URL(url));
+      return { items: [holder(requests.length, 100n)], next_page_params: requests.length === 1 ? { items_count: 1 } : null };
+    },
+  });
+  assert.deepEqual(requests.map(url => [url.pathname, url.searchParams.get("apikey"), url.searchParams.get("items_count")]), [
+    ["/8453/api/v2/tokens/0xDebt/holders", "test+key", null],
+    ["/8453/api/v2/tokens/0xDebt/holders", "test+key", "1"],
+  ]);
+});
+
 test("the page cap ends the walk and reports it incomplete", async () => {
   const { fetchDebtHolders } = await import("../src/explorerSeed");
   let n = 0;

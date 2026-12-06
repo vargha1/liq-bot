@@ -5,6 +5,7 @@ import { estimateGasUnits, SAME_ASSET_GAS } from "./evaluator";
 import { hopsFromPath } from "./uniswap";
 import { metrics } from "./metrics";
 import type { LiquidationOpportunity } from "./types";
+import type { PublicTxFees } from "./fees";
 
 // Re-export so index.ts doesn't need to change its import
 export { estimateGasUnits };
@@ -25,7 +26,7 @@ function describeRpcError(err: any): string {
   return parts.join(" | ");
 }
 
-type CooldownCause = "success" | "failure" | "external" | "svr";
+type CooldownCause = "success" | "failure" | "external" | "svr" | "dry-run";
 interface CooldownEntry { ts: number; cause: CooldownCause; failures?: number }
 
 // Short on purpose. A partial liquidation (50% close factor) frequently leaves the
@@ -43,6 +44,7 @@ const COOLDOWN_FAILURE_MAX_MS  = 300_000;
 
 function cooldownMsFor(entry: CooldownEntry): number {
   switch (entry.cause) {
+    case "dry-run":
     case "success":  return COOLDOWN_SUCCESS_MS;
     case "external": return COOLDOWN_EXTERNAL_MS;
     case "svr":      return COOLDOWN_SVR_MS;
@@ -55,7 +57,7 @@ function cooldownMsFor(entry: CooldownEntry): number {
 
 export class Executor {
   private contract:    ethers.Contract;
-  private submitWallet: ethers.Wallet;  // OPT 1: separate wallet for submission RPC
+  private submitWallet: ethers.Wallet | ethers.VoidSigner;
 
   // FIX: cache the submit-contract instance — creating new ethers.Contract
   // (with full ABI parse) on every liquidation was wasteful.
@@ -99,22 +101,15 @@ export class Executor {
   private sequencerProvider: ethers.JsonRpcProvider | null = null;
   private sequencerFailures = 0;
 
-  // Supplies the cycle's cached fee data. The trigger engine calls execute()
-  // without an override, so without this the single most latency-critical path
-  // in the bot paid for a getFeeData round-trip before it could even sign.
-  private feeDataSource: (() => ethers.FeeData | null) | null = null;
-
-  setFeeDataSource(fn: () => ethers.FeeData | null): void { this.feeDataSource = fn; }
-
   constructor(
-    private wallet: ethers.Wallet,
+    private wallet: ethers.Wallet | ethers.VoidSigner,
     contractAddress: string,
     fallbackProvider?: ethers.JsonRpcProvider,
   ) {
     this.contract = new ethers.Contract(contractAddress, LIQUIDATOR_ABI, wallet);
     this.fallbackProvider = fallbackProvider ?? null;
 
-    if (CONFIG.broadcastToSequencer && SEQUENCER_RPC) {
+    if (!CONFIG.dryRun && CONFIG.broadcastToSequencer && SEQUENCER_RPC) {
       try {
         // Submission-only endpoint: it serves eth_sendRawTransaction but not
         // eth_blockNumber/eth_chainId, so the network is pinned explicitly and
@@ -130,8 +125,8 @@ export class Executor {
 
     // OPT 1: If SUBMIT_RPC_URL is set, use a dedicated provider for tx submission.
     // This can be a lower-latency or geographically closer endpoint to the
-    // Arbitrum sequencer, giving us a few ms FCFS ordering advantage.
-    if (CONFIG.submitRpcUrl) {
+    // sequencer, reducing the time to reach an ordering round.
+    if (!CONFIG.dryRun && CONFIG.submitRpcUrl) {
       const submitProvider = new ethers.JsonRpcProvider(
         CONFIG.submitRpcUrl, undefined, { staticNetwork: true }
       );
@@ -148,6 +143,8 @@ export class Executor {
         if (v.ts < cutoff) this.recentlyExecuted.delete(k);
       }
     }, 60_000);
+
+    if (CONFIG.dryRun) return;
 
     // Bug #5 fix: periodic nonce sync to detect desync after dropped/replaced txs
     setInterval(async () => {
@@ -206,7 +203,7 @@ export class Executor {
   setPriceSource(fn: (asset: string) => bigint | null): void { this.priceSource = fn; }
 
   // Realised results, read from LiquidationExecuted receipts (not estimates).
-  readonly results = { confirmed: 0, reverted: 0, timedOut: 0, realizedProfitUsd: 0, gasSpentEth: 0 };
+  readonly results = { confirmed: 0, reverted: 0, timedOut: 0, paperCandidates: 0, realizedProfitUsd: 0, gasSpentEth: 0 };
 
   // Rolling outcome window used to raise the profit floor when reverts are common.
   private recentOutcomes: boolean[] = [];   // true = landed
@@ -242,7 +239,7 @@ export class Executor {
   // OPT 3: Execute with parallel queue support.
   // Returns immediately if this borrower is already being liquidated.
   // Allows up to CONFIG.maxConcurrentExecutions simultaneous executions.
-  async execute(opp: LiquidationOpportunity, currentBlock: bigint = 0n, feeDataOverride?: ethers.FeeData): Promise<ethers.TransactionReceipt | null> {
+  async execute(opp: LiquidationOpportunity, fees: PublicTxFees): Promise<ethers.TransactionReceipt | null> {
     const key = opp.borrower.toLowerCase();
 
     // Per-cause cooldown check
@@ -271,14 +268,25 @@ export class Executor {
       return null;
     }
 
-    const promise = this._executeOne(opp, feeDataOverride).finally(() => {
+    if (CONFIG.dryRun) {
+      this.results.paperCandidates++;
+      this.recentlyExecuted.set(key, { ts: Date.now(), cause: "dry-run" });
+      logger.info(
+        `DRY RUN | borrower=${opp.borrower} ${opp.collateralSymbol}->${opp.debtSymbol} ` +
+        `repay=${opp.debtToCover} gas=$${opp.gasCostUsd.toFixed(2)} estNet=$${opp.netProfitUsd.toFixed(2)} ` +
+        `maxGas=${ethers.formatUnits(fees.gasPrice, "gwei")}gwei`
+      );
+      return null;
+    }
+
+    const promise = this._executeOne(opp, fees).finally(() => {
       this.inFlight.delete(key);
     });
     this.inFlight.set(key, promise);
     return promise;
   }
 
-  private async _executeOne(opp: LiquidationOpportunity, feeDataOverride?: ethers.FeeData): Promise<ethers.TransactionReceipt | null> {
+  private async _executeOne(opp: LiquidationOpportunity, fees: PublicTxFees): Promise<ethers.TransactionReceipt | null> {
     const key = opp.borrower.toLowerCase();
     const e2eStart = performance.now();
     try {
@@ -307,24 +315,6 @@ export class Executor {
       // being rejected outright.
       const gasLimit = (gasUnits * BigInt(CONFIG.gasLimitMarginPct)) / 100n + BigInt(CONFIG.gasLimitBuffer);
 
-      const feeData = feeDataOverride ?? this.feeDataSource?.() ?? await this.getFeeDataResilient();
-
-      // NOTE on ordering. Arbitrum sequences FCFS by arrival time — priority tips
-      // do not reorder transactions, so there the tip is CLAMPED to the network's
-      // own maxFeePerGas rather than raising it: paying above the network rate buys
-      // no ordering while inflating the balance reservation above.
-      // Base (ordering "priority-fee") DOES sequence by tip, so there a tip above
-      // the suggested one is paid for by raising maxFeePerGas with it.
-      const tipCap       = BigInt(Math.round(CONFIG.timeboostPriorityGwei * 1e9));
-      const suggestedMax = feeData.maxFeePerGas ?? 0n;
-      let   maxFee       = suggestedMax > 0n ? suggestedMax : (feeData.gasPrice ?? 100_000_000n);
-      let   priority     = feeData.maxPriorityFeePerGas ?? 0n;
-      if (tipCap > priority) {
-        if (PROFILE.gas.ordering === "priority-fee" && suggestedMax > 0n) maxFee += tipCap - priority;
-        priority = tipCap;
-      }
-      if (priority > maxFee) priority = maxFee;   // clamp
-
       const txOpts: ethers.Overrides = {
         gasLimit,
         // REQUIRED. contract.fn.populateTransaction() only assembles to/data plus
@@ -335,9 +325,7 @@ export class Executor {
         // manually to broadcast the same raw tx to several endpoints, nothing
         // else fills this in.
         chainId: CHAIN_ID,
-        ...(suggestedMax > 0n
-          ? { maxFeePerGas: maxFee, maxPriorityFeePerGas: priority }
-          : { gasPrice: maxFee }),
+        ...fees.overrides,
       };
 
       // No local balance pre-flight. The node performs exactly this check when
@@ -358,7 +346,7 @@ export class Executor {
       // next attempt resyncs, and the catch below logs the provider's real
       // reason — "insufficient funds for gas * price + value" — through
       // describeRpcError, which is more precise than anything computed here.
-      logger.debug(`Gas: est=${gasUnits} limit=${gasLimit} maxFee=${Number(maxFee) / 1e9}gwei (${hops} hops)`);
+      logger.debug(`Gas: est=${gasUnits} limit=${gasLimit} maxFee=${ethers.formatUnits(fees.gasPrice, "gwei")}gwei (${hops} hops)`);
 
       // ── OPT 3: Nonce management for parallel submissions ───────────────────
       const nonce = await this.reserveNonce();
@@ -471,7 +459,7 @@ export class Executor {
         this.recentlyExecuted.set(key, { ts: Date.now(), cause: "failure", failures: prevFailures + 1 });
         this.results.reverted++;
         this.noteOutcome(false);
-        this.noteGas(receipt);
+        void this.noteGas(receipt);
         logger.error(`❌ Reverted: ${signedHash}`);
       } else {
         // No receipt: the tx may be dropped, leaving its nonce unused and every
@@ -548,16 +536,6 @@ export class Executor {
     return this.nonce++;   // synchronous — no interleaving after this point
   }
 
-  // getFeeData against the WS provider throws while it is being replaced, which
-  // would abort an otherwise-valid liquidation. Try each endpoint in turn.
-  private async getFeeDataResilient(): Promise<ethers.FeeData> {
-    let lastErr: unknown;
-    for (const p of this.receiptProviders()) {
-      try { return await p.getFeeData(); } catch (e) { lastErr = e; }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error("getFeeData failed on all endpoints");
-  }
-
   // Providers to poll for a receipt, primary first. Includes the HTTP fallback
   // so a mid-flight WS reconnect doesn't turn every confirmed tx into a
   // "confirmation timeout".
@@ -594,9 +572,22 @@ export class Executor {
     return null;
   }
 
-  private noteGas(receipt: ethers.TransactionReceipt): void {
-    const gasCost = receipt.gasUsed * (receipt.gasPrice ?? 0n);
-    this.results.gasSpentEth += Number(ethers.formatEther(gasCost));
+  private async noteGas(receipt: ethers.TransactionReceipt): Promise<void> {
+    let gasCost = receipt.gasUsed * receipt.gasPrice;
+    if (PROFILE.l1Fee.kind === "op-stack") {
+      try {
+        // Ethers drops the OP Stack L1 data fee when it formats a receipt.
+        const provider = this.fallbackProvider ?? (this.submitWallet.provider as ethers.JsonRpcApiProvider);
+        const raw = await provider.send("eth_getTransactionReceipt", [receipt.hash]);
+        if (typeof raw?.l1Fee !== "string") throw new Error("receipt has no l1Fee");
+        gasCost += BigInt(raw.l1Fee);
+      } catch {
+        logger.warn(`Gas: Base L1 data fee unavailable for ${receipt.hash}; recording execution gas only`);
+      }
+    }
+    const gasEth = ethers.formatEther(gasCost);
+    this.results.gasSpentEth += Number(gasEth);
+    logger.info(`Gas: ${receipt.gasUsed} units | ${gasEth} ${PROFILE.nativeSymbol} | ${receipt.hash}`);
   }
 
   private _parseReceipt(receipt: ethers.TransactionReceipt): void {
@@ -620,9 +611,7 @@ export class Executor {
         }
       } catch { /* non-matching log */ }
     }
-    this.noteGas(receipt);
-    const gasCost = receipt.gasUsed * (receipt.gasPrice ?? 0n);
-    logger.info(`Gas: ${receipt.gasUsed} | ${ethers.formatEther(gasCost)} ${PROFILE.nativeSymbol}`);
+    void this.noteGas(receipt);
   }
 
   async withdraw(tokenAddress: string): Promise<void> {

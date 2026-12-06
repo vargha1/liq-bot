@@ -13,8 +13,9 @@
 
 ## Why liquidations work
 
-When a borrower's Health Factor drops below 1.0, their position is insolvent.
-Aave allows anyone to repay their debt and receive their collateral at a **discount** (the liquidation bonus):
+When a borrower's health factor falls below 1.0, the position becomes eligible
+for liquidation. Aave lets a liquidator repay eligible debt and seize collateral
+at a discount. The reserve and e-mode category determine the bonus.
 
 | Collateral | Bonus  |
 |-----------|--------|
@@ -25,58 +26,59 @@ Aave allows anyone to repay their debt and receive their collateral at a **disco
 | LINK       | 10%    |
 | AAVE       | 10%    |
 
-Example: borrower has $10,000 WETH collateral and $8,500 USDC debt.
-- Market drops → HF = 0.98
-- You repay $4,250 USDC (50% close factor)
-- You receive $4,462 WETH (5% bonus = $212 gross profit)
-- Gas cost on Arbitrum: ~$1–3
-- Net profit: ~$210
-
-## vs. Cross-DEX Arb (old strategy)
-
-| Factor | DEX Arb | Liquidations |
-|--------|---------|--------------|
-| Profit per event | $1–10 | $10–500+ |
-| Competition | Extreme (ms windows) | Moderate (minutes window) |
-| Window duration | ~250ms | Minutes to hours |
-| Requires speed | Yes (Rust bots) | No (TypeScript fine) |
-| Spread needed | >0.4% (rare) | HF < 1.0 (happens daily) |
+For a $4,250 repayment at a 5% bonus, the $212.50 headline bonus is the
+starting point. The protocol share, flashloan premium, swap execution and gas
+reduce it. Over a run, subtract gas for reverts, SVR bids and gas where applicable,
+and RPC and hosting costs. Compare that result with actual on-chain proceeds.
+[Aave V3 liquidation rules](https://aave.com/docs/aave-v3/smart-contracts/pool#liquidationcall)
 
 ## Setup
 
-### 1. Deploy `LiquidatorContract.sol`
-
-```bash
-# Deployer becomes owner. The contract self-funds via flash loans — no capital needed in it.
-# Constructor: (Uniswap SwapRouter02, Aave V3 Pool) — the deploy script passes the right pair.
-CHAIN=arbitrum npm run deploy-liquidator -- --yes
-```
-
-A contract deployed before the Pool became a constructor argument is Arbitrum-only and
-keeps working unchanged; Base needs a fresh deployment.
-
-### 2. Configure
+### 1. Run in dry-run mode
 
 ```bash
 npm install
 cp .env.example .env
 ```
 
-Fill in `.env`:
+Set these values in `.env` for one chain.
 ```
+CHAIN=arbitrum
 RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_KEY
-PRIVATE_KEY=your_private_key
-CONTRACT_ADDRESS=0xYourDeployedContract
-MIN_PROFIT_USD=10
+RPC_WS=wss://arb-mainnet.g.alchemy.com/v2/YOUR_KEY
+DRY_RUN=true
 ```
 
-### 3. Run
+For a fresh borrower cache, use `BLOCKSCOUT_API_KEY`, `THEGRAPH_API_KEY`, or an
+RPC with historical log access. Blockscout's hosted API uses the selected chain
+ID and requires an API key. [Blockscout API migration](https://www.blog.blockscout.com/news-july-1-is-pro-api-day/)
 
 ```bash
-npm run diagnose    # check current liquidatable positions (no trades)
-npm run dev         # run the bot
-npm run build && npm start  # production
+npm run dev
+npm run deploy-liquidator -- --compile
+npm run simulate-liquidation
 ```
+
+Dry-run logs public candidates and estimated returns with no wallet key or
+deployed contract. With `SVR_ENABLED=true` on Arbitrum it also logs potential SVR
+bids. The simulator exercises the contract via read-only RPC calls with state
+overrides. It uses a simulated oracle move, so a pass verifies the call path.
+
+Wait for the model coverage in the heartbeat to build, then compare detected
+borrowers against actual Aave `LiquidationCall` events. Use the events and
+receipts to measure detection latency, missed opportunities and gas paid by
+winners before choosing an RPC plan or deciding which pairs to prioritize.
+[Aavescan liquidation events](https://aavescan.com/liquidations)
+
+### 2. Enable live execution
+
+Set `PRIVATE_KEY` for the funded owner wallet. Use `npm run deploy-liquidator`
+to check the deployment cost for the configured chain and add `-- --yes` to
+deploy. Set the resulting `CONTRACT_ADDRESS` and explicitly set `DRY_RUN=false`.
+Startup checks the contract owner, Aave pool and router. `PRIORITY_FEE_GWEI`
+sets the public transaction tip and `MAX_GAS_GWEI` rejects fee caps above the
+configured limit. `MIN_PROFIT_USD` applies to estimated net per opportunity.
+[Arbitrum priority ordering](https://blog.arbitrum.io/competing-for-transaction-priority-on-arbitrum/)
 
 ## Architecture
 
@@ -139,7 +141,7 @@ Going live, in order, each step explicit and irreversible only by your own comma
 ```
 npm run svr -- deploy --yes        # deploy AaveSvrSolver (prints the cost first)
 npm run svr -- bond 0.0003 --yes   # bond ETH with Atlas
-# set SVR_SOLVER_ADDRESS, then SVR_DRY_RUN=false
+# set SVR_SOLVER_ADDRESS, DRY_RUN=false and SVR_DRY_RUN=false
 ```
 
 Expect competition: the two bids in the auction that prompted this work were within 3%
@@ -161,12 +163,12 @@ per chain automatically.
 
 Setup for Base:
 
-1. `RPC_URL` / `RPC_WS` for Base (an archive-capable plan lets the first run scan history;
-   otherwise set `THEGRAPH_API_KEY`).
+1. Set Base `RPC_URL` and `RPC_WS`. For the first seed, configure `BLOCKSCOUT_API_KEY`,
+   `THEGRAPH_API_KEY`, or historical log access.
 2. Deploy the contract for Base: `CHAIN=base npm run deploy-liquidator` is a dry run that
    prints the cost; add `-- --yes` to broadcast. It passes Base's Aave Pool and Uniswap
    SwapRouter02, and verifies the deployment. Put the address in `CONTRACT_ADDRESS`.
-3. Fund the wallet with a little ETH on Base (a liquidation costs well under a cent).
+3. Before going live, fund the wallet with ETH for Base transaction fees.
 4. Before going live, `CHAIN=base npm run simulate-liquidation` runs the real flow
    (flashloan, liquidationCall, swap, repay) against live Base state with nothing
    deployed or sent, and `CHAIN=base npx tsx src/checkModel.ts <rpc> <borrower>` should
@@ -178,13 +180,13 @@ How Base differs, and what the bot does about it:
 |---|---|---|
 | Ordering | first come, first served | by priority tip, so `TIMEBOOST_PRIORITY_GWEI` matters |
 | L1 data fee | ArbGasInfo | OP-stack GasPriceOracle (tiny since blobs) |
-| Block time | 250 ms | 2 s (all block-count windows are converted from time) |
+| Block time | 250 ms | 200 ms |
 | Chainlink SVR / sequencer feed | supported | not available, so ignored with a warning |
 | Price feeds | Chainlink + CAPO | Chainlink + CAPO (6 aggregators), resolved the same way |
 
 Seeding on Base: the first run looks for borrowers in the Aave subgraph (needs
 `THEGRAPH_API_KEY` and a correct `AAVE_SUBGRAPH_ID`), then in the holders of Aave's
-variable-debt tokens on Blockscout (no key, no archive RPC; `EXPLORER_MIN_DEBT_USD` sets how
+variable-debt tokens on Blockscout (API key, no archive RPC; `EXPLORER_MIN_DEBT_USD` sets how
 deep it reads), then by scanning logs. The result is cached in `borrowers-cache.base.json`;
 an empty list is never saved.
 
@@ -210,4 +212,4 @@ await executor.withdraw("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"); // WETH
 - **Subgraph latency** — The Graph may lag 1–2 blocks. We compensate by also watching live events.
 - **Flash loan cost** — Aave charges 0.05% premium. On a $5,000 liquidation that's $2.50, well below the 5–10% bonus.
 - **Route freshness** — Routes come from a background QuoterV2 cache. The contract enforces a break-even minimum output on-chain, so a stale route reverts instead of losing money.
-- **Min position size** — Aave requires >$1,000 collateral AND >$1,000 debt for partial liquidations. Below that, full liquidation is allowed. Small positions ($500–$2,000) may not be profitable after gas.
+- **Liquidation sizing** — Aave normally caps the repay amount at 50% of total debt when HF is above 0.95 and the selected collateral and debt each reach $2,000. A partial liquidation generally must leave at least $1,000 on each side unless it clears the debt or collateral. [Aave V3 liquidation rules](https://aave.com/docs/aave-v3/smart-contracts/pool#liquidationcall)

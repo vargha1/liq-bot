@@ -36,6 +36,7 @@
 // therefore feed → Set<asset>, not feed → asset.
 
 import { ethers } from "ethers";
+import type { PublicTxFees } from "./fees";
 import { logger } from "./logger";
 import {
   CONFIG, RESERVES, AAVE_ORACLE, ORACLE_ABI, MULTICALL3, MULTICALL3_ABI, PROFILE,
@@ -260,7 +261,7 @@ export class TriggerEngine {
     private oracle:     AaveOracle,
     private evaluator:  Evaluator,
     private executor:   Executor,
-    private getGasPrice: () => bigint,
+    private getPublicFees: () => PublicTxFees | null,
     private canFire:     () => boolean,
     private getProvider: () => ethers.Provider,       // WS — used only for log subscriptions
     private getReadProvider: () => ethers.Provider,   // HTTP — used for all eth_call reads
@@ -886,7 +887,11 @@ export class TriggerEngine {
         if (c.pos.healthFactor < TRIGGER_HF_CEILING) this.statCandidates++;
       }
 
-      const gasPrice = this.getGasPrice();
+      const fees = this.getPublicFees();
+      if (!fees) {
+        logger.debug("Trigger: fee data is stale, unavailable, or above MAX_GAS_GWEI");
+        return;
+      }
       const ethPrice = this.evaluator.ethPriceCached() || 3000; // gas-cost input only
 
       const now = Date.now();
@@ -940,7 +945,7 @@ export class TriggerEngine {
         const stalePrice   = this.oracle.maxAgeMs(assetsUsed) > CONFIG.maxPriceAgeMs;
 
         const opp = this.evaluator.buildFromLocal(
-          cand.pos, cand.collaterals, cand.debts, prices, gasPrice, ethPrice,
+          cand.pos, cand.collaterals, cand.debts, prices, fees.gasPrice, ethPrice,
         );
         if (!opp) continue;
         built.push({ key, hfLocal: cand.hfLocal, hfE18, usedEstimate, stalePrice, opp });
@@ -956,7 +961,7 @@ export class TriggerEngine {
       const marginal:  BuiltOpp[] = [];
       for (const b of built) (this.shouldFireBlind(b) ? confident : marginal).push(b);
 
-      const fired = this.fireAll(confident, now);
+      const fired = this.fireAll(confident, now, fees);
       if (marginal.length > 0) {
         // Claim the dedupe window BEFORE the confirmation round-trip. firedAt is
         // documented as "last dispatch ts", but only fireAll was writing it, so a
@@ -967,7 +972,7 @@ export class TriggerEngine {
         // costs nothing when the candidate survives, since fireAll refreshes the
         // timestamp on the way out.
         for (const m of marginal) this.firedAt.set(m.key, now);
-        this.confirmThenFire(marginal, now, block);
+        this.confirmThenFire(marginal, fees, block);
       }
 
 
@@ -1082,7 +1087,7 @@ export class TriggerEngine {
   }
 
   // Dispatch a pre-sorted list, respecting executor capacity.
-  private fireAll(built: BuiltOpp[], now: number): number {
+  private fireAll(built: BuiltOpp[], now: number, fees: PublicTxFees): number {
     let fired = 0;
     for (let i = 0; i < built.length; i++) {
       const { key, hfLocal, opp } = built[i]!;
@@ -1104,7 +1109,7 @@ export class TriggerEngine {
           `${opp!.collateralSymbol}->>${opp!.debtSymbol} net=$${opp!.netProfitUsd.toFixed(2)} — firing`
         );
       // Executor still enforces cooldown / in-flight guards internally.
-      this.executor.execute(opp!).catch(e =>
+      this.executor.execute(opp!, fees).catch(e =>
         logger.error(`Trigger exec error: ${e?.shortMessage ?? e?.message ?? e}`)
       );
     }
@@ -1114,7 +1119,7 @@ export class TriggerEngine {
   // Marginal candidates: confirm against Aave's own getUserAccountData before
   // committing gas. Anything the chain reports at or above 1.0 is dropped —
   // liquidationCall would revert with HealthFactorNotBelowThreshold().
-  private confirmThenFire(marginal: BuiltOpp[], now: number, block?: number): void {
+  private confirmThenFire(marginal: BuiltOpp[], fees: PublicTxFees, block?: number): void {
     const addresses = marginal.map(m => m.key);
     // dispatch() claimed the dedupe window for these before the round-trip. A
     // verdict of "not liquidatable" (or no verdict at all) must not keep it: the
@@ -1168,7 +1173,7 @@ export class TriggerEngine {
           this.notLiquidatable.delete(m.key);
           survivors.push(m);
         }
-        if (survivors.length > 0) this.fireAll(survivors, Date.now());
+        if (survivors.length > 0) this.fireAll(survivors, Date.now(), fees);
       })
       .catch(e => { release(); logger.debug(`trigger confirm failed: ${e?.message ?? e}`); });
   }

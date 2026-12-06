@@ -23,8 +23,9 @@ import { PROFILE, type ReserveConfig } from "./chains";
 
 export const CONFIG = {
   rpcUrl:            req("RPC_URL"),
-  privateKey:        req("PRIVATE_KEY"),
-  contractAddress:   req("CONTRACT_ADDRESS"),
+  dryRun:            opt("DRY_RUN", "true") !== "false",
+  privateKey:        opt("PRIVATE_KEY", ""),
+  contractAddress:   opt("CONTRACT_ADDRESS", ""),
   minProfitUsd:      num("MIN_PROFIT_USD", "0.07"),  // lowered from $0.50 — on Arbitrum gas is cheap
   // Lowered from 1000: each multicall sub-chunk costs a full RPC round-trip
   // (~0.3-3s depending on provider) and the whole cycle serializes behind it.
@@ -161,29 +162,15 @@ export const CONFIG = {
   // Haircut (bps) on the estimated swap output in the profit decision. NOT the
   // on-chain floor — that is the break-even output; see Evaluator.finalize.
   slippageBps:       int("SLIPPAGE_BPS", "30"),
-  // OPT 1: Separate RPC for tx submission — can be a lower-latency endpoint.
-  // If not set, falls back to the main RPC_URL. On Arbitrum, Timeboost express
-  // lane is dominated by Selini/Wintermute (~90% of rounds per empirical research).
-  // The practical equivalent for a solo bot is maximising the priority tip so the
-  // FCFS sequencer orders us first among non-express-lane transactions.
+  // Optional lower-latency endpoint for submission.
   submitRpcUrl:      opt("SUBMIT_RPC_URL", ""),
   // Broadcast every signed liquidation to Arbitrum's public sequencer endpoint
   // in addition to the configured RPCs. Submitting straight to the sequencer
   // removes the forwarding hop your general-purpose RPC provider adds, which is
   // pure latency on the one path where latency decides whether you win.
   broadcastToSequencer: opt("BROADCAST_TO_SEQUENCER", "true") !== "false",
-  // Priority tip in gwei. The default comes from the chain profile.
-  //
-  // Base: the sequencer orders by priority fee, so the tip DOES buy position — raise
-  // it if you keep arriving second to the same competitor.
-  //
-  // Arbitrum — CORRECTION: this does NOT buy earlier ordering. Its sequencer is
-  // strictly first-come-first-served by arrival time; priority fees do not
-  // reorder transactions (see the note in executor.ts, which had this right
-  // while this comment did not). Ordering is decided by arrival time and, above
-  // that, by Timeboost's express lane — which is auctioned, not tipped for.
-  // The tip is kept because it is harmless and costs almost nothing on L2.
-  timeboostPriorityGwei: num("TIMEBOOST_PRIORITY_GWEI", String(PROFILE.gas.tipGwei)),
+  // Both sequencers consider priority fees. Keep the old env name as a fallback.
+  priorityFeeGwei: num("PRIORITY_FEE_GWEI", opt("TIMEBOOST_PRIORITY_GWEI", String(PROFILE.tipGwei))),
   // OPT 3: Max concurrent liquidation executions in the parallel queue.
   maxConcurrentExecutions: int("MAX_CONCURRENT_EXECUTIONS", "3"),
   // OPT 4 (retired): hot-path Uniswap quotes were removed — amountOutMinimum is
@@ -307,7 +294,7 @@ export const CONFIG = {
   // Off unless asked for. Even when on it only LOGS what it would bid until
   // SVR_DRY_RUN=false, so turning it on risks nothing.
   svrEnabled:         opt("SVR_ENABLED", "false") === "true",
-  svrDryRun:          opt("SVR_DRY_RUN", "true") !== "false",
+  svrDryRun:          opt("DRY_RUN", "true") !== "false" || opt("SVR_DRY_RUN", "true") !== "false",
   svrWsUrl:           opt("SVR_WS_URL", "wss://svr-bid-endpoint.chain.link/ws/solver"),
   // The deployed AaveSvrSolver (SvrSolver.sol). Required for live bidding only.
   svrSolverAddress:   opt("SVR_SOLVER_ADDRESS", ""),
@@ -368,8 +355,10 @@ function buildSubgraphUrl(): string {
   return `https://gateway.thegraph.com/api/${key}/subgraphs/id/${id}`;
 }
 export const AAVE_SUBGRAPH_URL = buildSubgraphUrl();
-// Blockscout fallback for seeding borrowers (see explorerSeed.ts).
-export const EXPLORER_API = opt("EXPLORER_API_URL", PROFILE.explorerApi);
+// Hosted Blockscout uses one authenticated API with a chain ID in the path.
+export const BLOCKSCOUT_API_KEY = opt("BLOCKSCOUT_API_KEY", "").trim();
+export const EXPLORER_API = opt("EXPLORER_API_URL",
+  BLOCKSCOUT_API_KEY ? `https://api.blockscout.com/${PROFILE.chainId}` : "");
 
 // ─── Address checksum validation ─────────────────────────────────────────────
 // ethers v6 throws INVALID_ARGUMENT on any contract call that uses an address
@@ -527,6 +516,8 @@ export const LIQUIDATOR_ABI = [
   "function withdrawNative() external",
   "function revokeApproval(address token, address spender) external",
   "function owner() external view returns (address)",
+  "function AAVE_POOL() external view returns (address)",
+  "function SWAP_ROUTER() external view returns (address)",
   "event LiquidationExecuted(address indexed borrower, address indexed collateralAsset, address indexed debtAsset, uint256 debtCovered, uint256 collateralReceived, uint256 profitRaw, uint256 flashloanPremium)",
 ];
 

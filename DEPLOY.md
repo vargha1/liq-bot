@@ -2,17 +2,11 @@
 
 ## A note on server location first
 
-This bot competes on latency. Arbitrum's sequencer is in the US, so a German
-server pays roughly **80–120 ms extra round-trip on every submission** compared
-with a US-East host. On a first-come-first-served sequencer that is the whole
-race for contested liquidations.
-
-Germany is fine for running it, and every non-latency benefit here still
-applies. But if you find you are consistently arriving second, move the host
-closer to the sequencer before tuning anything else — no amount of code will
-recover a 100 ms network handicap.
-
-Everything below works regardless of region.
+Arbitrum One uses priority gas auctions. Arrival time determines which
+ordering round a transaction enters and breaks equal-priority ties. Use the
+bot's timing logs and competing receipts to measure whether a different RPC
+or host region would improve outcomes.
+[Arbitrum priority ordering](https://blog.arbitrum.io/competing-for-transaction-priority-on-arbitrum/)
 
 ## 1. Node.js 22
 
@@ -79,7 +73,9 @@ sudo -u liqbot chmod 600 .env
 sudo -u liqbot nano .env
 ```
 
-Required: `RPC_URL`, `RPC_WS`, `PRIVATE_KEY`, `CONTRACT_ADDRESS`.
+Set `RPC_URL` and `RPC_WS` for the selected chain. The default `DRY_RUN=true`
+logs candidates without a wallet key or deployment. Live execution requires
+`PRIVATE_KEY`, `CONTRACT_ADDRESS`, and `DRY_RUN=false`.
 
 `chmod 600` matters — the file holds the key that controls your liquidator
 contract.

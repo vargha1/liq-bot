@@ -60,7 +60,7 @@ const hopsOf = hopsFromPath;
 
 export interface SvrBidderDeps {
   trigger:         TriggerEngine;
-  wallet:          ethers.Wallet;
+  wallet:          ethers.Wallet | ethers.VoidSigner;
   getReadProvider: () => ethers.Provider;
   canBid:          () => boolean;
   onBid?:          (borrower: string) => void;

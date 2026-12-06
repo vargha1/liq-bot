@@ -19,6 +19,7 @@
 // Scenarios: the liquidation succeeds; the swap output (hence real profit) is found
 // by bisecting amountOutMinimum; a floor above the output reverts; a non-owner and an
 // expired deadline are refused.
+import "dotenv/config";
 import * as fs from "fs";
 import * as path from "path";
 import { ethers } from "ethers";
@@ -46,6 +47,7 @@ const chainOf = async (url: string): Promise<bigint | null> => {
   const r: any = await fetch(url, {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    signal: AbortSignal.timeout(8_000),
   }).then(x => x.json()).catch(() => null);
   return r?.result ? BigInt(r.result) : null;
 };
@@ -55,10 +57,11 @@ async function rpc(method: string, params: unknown[]): Promise<any> {
     const r: any = await fetch(url, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(8_000),
     }).then(x => x.json()).catch(e => ({ error: { message: String(e) } }));
     if (!r.error) { rpcUrl = url; return r.result; }
     lastErr = r.error.data ?? r.error.message;
-    if (!/override|not supported|403|forbidden|rate|limit|range/i.test(String(r.error.message))) break;
+    if (!/override|not supported|403|forbidden|rate|limit|range|archive|timeout|fetch failed/i.test(String(r.error.message))) break;
   }
   throw new Error(typeof lastErr === "string" ? lastErr : JSON.stringify(lastErr));
 }
@@ -78,7 +81,7 @@ async function ethCall(to: string, data: string, overrides?: object): Promise<st
 }
 
 async function runtimeCode(): Promise<string> {
-  if (!fs.existsSync(ARTIFACT)) throw new Error(`${path.relative(process.cwd(), ARTIFACT)} missing - run: CHAIN=${PROFILE.key} npm run deploy-liquidator`);
+  if (!fs.existsSync(ARTIFACT)) throw new Error(`${path.relative(process.cwd(), ARTIFACT)} missing - run npm run deploy-liquidator -- --compile for ${PROFILE.name}`);
   const a = JSON.parse(fs.readFileSync(ARTIFACT, "utf8"));
   const args = abi.encode(["address", "address"], [PROFILE.uniswap.router, PROFILE.aave.pool]);
   // No `to`: the node executes the creation code and returns the runtime code.
@@ -89,15 +92,21 @@ const weth = PROFILE.routing.weth;
 const usdc = PROFILE.routing.usdc;
 
 // A borrower with WETH collateral and USDC variable debt, from recent Borrow events.
-async function findBorrower(): Promise<string> {
+const accountTypes = ["uint256", "uint256", "uint256", "uint256", "uint256", "uint256"];
+
+async function findBorrower(crashed: bigint, priceOverride: object): Promise<string> {
   const head = Number(BigInt(await rpc("eth_blockNumber", [])));
   const topic = ethers.id("Borrow(address,address,address,uint256,uint8,uint256,uint16)");
   const reserveTopic = "0x" + addr32(usdc);
   const seen = new Set<string>();
+  let scanned = 0;
+  let logError: unknown;
   for (let to = head, tries = 0; tries < 40 && seen.size < 60; to -= 1500, tries++) {
     let logs: any[] = [];
-    try { logs = await rpc("eth_getLogs", [{ address: PROFILE.aave.pool, topics: [topic, reserveTopic], fromBlock: "0x" + (to - 1499).toString(16), toBlock: "0x" + to.toString(16) }]); }
-    catch { continue; }
+    try {
+      logs = await rpc("eth_getLogs", [{ address: PROFILE.aave.pool, topics: [topic, reserveTopic], fromBlock: "0x" + (to - 1499).toString(16), toBlock: "0x" + to.toString(16) }]);
+      scanned++;
+    } catch (e) { logError = e; continue; }
     for (const l of logs) seen.add("0x" + String(l.topics[2]).slice(26));
   }
   for (const b of seen) {
@@ -106,10 +115,16 @@ async function findBorrower(): Promise<string> {
     const [w, u] = await Promise.all([g(weth), g(usdc)]);
     const wd = abi.decode(["uint256","uint256","uint256","uint256","uint256","uint256","uint256","uint40","bool"], w);
     const ud = abi.decode(["uint256","uint256","uint256","uint256","uint256","uint256","uint256","uint40","bool"], u);
-    // collateral enabled in WETH worth > 0.5 WETH, USDC debt > $500
-    if (wd[8] && wd[0] > 5n * 10n ** 17n && ud[2] > 500_000_000n) return ethers.getAddress(b);
+    // The test repays 300 USDC. Keep enough on both sides for Aave's dust rule.
+    if (!wd[8] || wd[0] * crashed / 10n ** 18n < 1_400n * 10n ** 8n || ud[2] < 1_310_000_000n) continue;
+    const account = abi.decode(accountTypes,
+      await ethCall(PROFILE.aave.pool, sel("getUserAccountData(address)") + addr32(b), priceOverride));
+    if (account[5] < 10n ** 18n) return ethers.getAddress(b);
   }
-  throw new Error("no suitable borrower found in recent Borrow events - pass one as an argument");
+  if (scanned === 0) {
+    throw new Error(`Borrow log discovery failed: ${logError}. Pass a borrower address or set SIM_RPC to an RPC that supports the log range.`);
+  }
+  throw new Error(`No suitable WETH/USDC borrower among ${seen.size} recent borrowers. Pass a borrower address as an argument.`);
 }
 
 async function main(): Promise<void> {
@@ -124,9 +139,6 @@ async function main(): Promise<void> {
   if (usable.length === 0) throw new Error(`no RPC serving ${PROFILE.name} (chain ${PROFILE.chainId}) is reachable - set SIM_RPC`);
   RPCS.length = 0; RPCS.push(...usable);
 
-  const borrower = process.argv[2] ?? await findBorrower();
-  console.log(`Chain ${PROFILE.name} | borrower ${borrower} | rpc ${rpcUrl.split("/")[2]}`);
-
   const code = await runtimeCode();
   check("runtime code obtained from creation code", code.length > 1000, `(${(code.length - 2) / 2} bytes)`);
 
@@ -137,9 +149,12 @@ async function main(): Promise<void> {
   const crashed = (priceNow * 60n) / 100n;
   console.log(`WETH price: $${Number(priceNow) / 1e8} -> simulated $${Number(crashed) / 1e8} (source ${source})`);
 
-  const overrides = { [CONTRACT]: { code }, [source]: { code: constWord(crashed) } };
+  const priceOverride = { [source]: { code: constWord(crashed) } };
+  const borrower = process.argv[2] ?? await findBorrower(crashed, priceOverride);
+  console.log(`Chain ${PROFILE.name} | borrower ${borrower} | rpc ${rpcUrl.split("/")[2]}`);
+  const overrides = { [CONTRACT]: { code }, ...priceOverride };
 
-  const acct = abi.decode(["uint256","uint256","uint256","uint256","uint256","uint256"],
+  const acct = abi.decode(accountTypes,
     await ethCall(PROFILE.aave.pool, sel("getUserAccountData(address)") + addr32(borrower), overrides));
   const hf = Number(acct[5]) / 1e18;
   console.log(`borrower under simulated price: collateral $${Number(acct[0]) / 1e8}, debt $${Number(acct[1]) / 1e8}, HF ${hf.toFixed(4)}`);

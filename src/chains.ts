@@ -43,9 +43,6 @@ export interface ChainProfile {
   };
   uniswap: { router: string; quoter: string };
   multicall3: string;
-  // Blockscout base URL used to seed borrowers when the subgraph and historical
-  // eth_getLogs are both unavailable ("" = none; override with EXPLORER_API_URL).
-  explorerApi: string;
 
   blockTimeMs: number;
   // eth_getLogs range per request during the historical scan (halved on failure).
@@ -60,13 +57,7 @@ export interface ChainProfile {
   //   multicall : Multicall3.getBlockNumber() (block.number is the L2 number)
   blockNumberSource: "arbsys" | "multicall";
 
-  gas: {
-    maxGasWei: bigint;                  // above this a gas price is treated as bogus
-    tipGwei:   number;                  // default priority tip
-    // fcfs: arrival time orders transactions, a tip buys nothing.
-    // priority-fee: the sequencer orders by tip, so the tip raises maxFeePerGas.
-    ordering:  "fcfs" | "priority-fee";
-  };
+  tipGwei: number;                       // default priority tip
   sequencerRpc:     string;             // direct-broadcast endpoint, "" if none
   sequencerFeedUrl: string;             // pre-block transaction feed, "" if none
   svrSupported:     boolean;            // Chainlink SVR / Atlas auctions (Arbitrum only)
@@ -120,16 +111,15 @@ const ARBITRUM: ChainProfile = {
     quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",   // QuoterV2
   },
   multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
-  explorerApi: "",   // not needed: the subgraph seeds Arbitrum. Set EXPLORER_API_URL=https://arbitrum.blockscout.com to try it.
   blockTimeMs: 250,
   scanChunk: 3_000n,
   l1Fee: { kind: "arbitrum", overheadBytes: 0 },
   blockNumberSource: "arbsys",
-  gas: { maxGasWei: 2_000_000_000n, tipGwei: 0.1, ordering: "fcfs" },
+  tipGwei: 0.1,
   // Arbitrum One's public sequencer RPC accepts eth_sendRawTransaction directly,
   // which skips the forwarding hop a general-purpose provider adds.
   sequencerRpc: "https://arb1-sequencer.arbitrum.io/rpc",
-  sequencerFeedUrl: "wss://arb1.arbitrum.io/feed",
+  sequencerFeedUrl: "wss://arb1-feed.arbitrum.io/feed",
   svrSupported: true,
   routing: {
     weth: ARB_WETH,
@@ -233,8 +223,7 @@ const BASE: ChainProfile = {
     quoter: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",   // QuoterV2
   },
   multicall3: "0xcA11bde05977b3631167028862bE2a173976CA11",
-  explorerApi: "https://base.blockscout.com",
-  blockTimeMs: 2000,
+  blockTimeMs: 200,                      // Denim native blocks
   scanChunk: 10_000n,
   // Fjord GasPriceOracle: fee scales linearly with the unsigned transaction size.
   // overheadBytes covers the signature/nonce/gas fields the calldata estimate omits.
@@ -242,7 +231,7 @@ const BASE: ChainProfile = {
   blockNumberSource: "multicall",
   // Base's sequencer orders by priority fee, so unlike Arbitrum a tip buys position.
   // Base fee is ~0.005 gwei, so even 0.05 gwei is a few cents on a liquidation.
-  gas: { maxGasWei: 2_000_000_000n, tipGwei: 0.05, ordering: "priority-fee" },
+  tipGwei: 0.05,
   sequencerRpc: "https://mainnet-sequencer.base.org",
   sequencerFeedUrl: "",
   svrSupported: false,

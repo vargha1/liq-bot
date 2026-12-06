@@ -107,19 +107,6 @@ const HF_EVAL_THRESHOLD = 9995n * 10n ** 14n; // 0.9995
 // route is cached yet and the output can only be estimated from oracle prices.
 const UNQUOTED_IMPACT_BPS = 10;
 
-const MAX_REASONABLE_GAS_WEI = PROFILE.gas.maxGasWei;
-
-// An L2 gas price is 0.01–0.5 gwei. If gasPrice > cap it's likely an
-// L1-equivalent estimate that would make every opportunity look unprofitable.
-export function sanitizeGasPrice(gasPrice: bigint): bigint {
-  if (gasPrice > MAX_REASONABLE_GAS_WEI) {
-    const cap = Number(MAX_REASONABLE_GAS_WEI) / 1e9;
-    logger.warn(`  eval gasPrice=${Number(gasPrice)/1e9}gwei seems high for ${PROFILE.name} — capping at ${cap} gwei`);
-    return MAX_REASONABLE_GAS_WEI;
-  }
-  return gasPrice;
-}
-
 interface PairPickContext {
   position:         BorrowerPosition;
   collaterals:      AssetPosition[];
@@ -453,7 +440,7 @@ export class Evaluator {
 
     const best = pickBestPair({
       position, collaterals, debts, prices,
-      effectiveGasPrice: sanitizeGasPrice(gasPrice),
+      effectiveGasPrice: gasPrice,
       ethPrice,
       l1BaseFeeWei: this._l1BaseFeeWei,
       registry: this.registry,
@@ -501,7 +488,7 @@ export class Evaluator {
 
     const best = pickBestPair({
       position, collaterals, debts, prices: priceMap,
-      effectiveGasPrice: sanitizeGasPrice(gasPrice),
+      effectiveGasPrice: gasPrice,
       ethPrice: ethPriceUsd,
       l1BaseFeeWei: this._l1BaseFeeWei,
       registry: this.registry,
@@ -539,7 +526,6 @@ export class Evaluator {
     l1BaseFeeWei: bigint = this._l1BaseFeeWei,
     quiet = false,
   ): LiquidationOpportunity | null {
-    const effectiveGasPrice = sanitizeGasPrice(gasPrice);
     const isSameAsset = best.collateralAsset.toLowerCase() === best.debtAsset.toLowerCase();
 
     const collReserve = RESERVES[best.collateralSymbol];
@@ -559,7 +545,7 @@ export class Evaluator {
     let quoteBased      = false;
 
     if (isSameAsset) {
-      gasCostUsd  = txCostUsd(SAME_ASSET_GAS, 0, effectiveGasPrice, ethPrice, l1BaseFeeWei);
+      gasCostUsd  = txCostUsd(SAME_ASSET_GAS, 0, gasPrice, ethPrice, l1BaseFeeWei);
       expectedOut = best.expectedCollateral;
     } else {
       // ── Route: cached best-path, else deterministic heuristic ──────────────
@@ -575,7 +561,7 @@ export class Evaluator {
       // estimateGasUnits already returns BASE_GAS_UNITS + PER_HOP_GAS × hops.
       gasCostUsd = txCostUsd(
         estimateGasUnits(countHopsFromPath(swapPath)), (swapPath.length - 2) / 2,
-        effectiveGasPrice, ethPrice, l1BaseFeeWei,
+        gasPrice, ethPrice, l1BaseFeeWei,
       );
 
       // Oracle value of the collateral we will sell, in debt-token units.
