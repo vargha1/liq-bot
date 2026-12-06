@@ -112,9 +112,14 @@ test("Graph-only seeding rejects an incomplete active positions snapshot", async
   const internals = tracker as any;
   t.mock.method(internals, "trySubgraph", () => internals.trySubgraphViaPositions());
   t.mock.method(internals, "scanEvents", () => assert.fail("historical on-chain scan was called"));
+  t.mock.method(internals, "fillMissedEvents", () => assert.fail("startup on-chain replay was called"));
   const previous = CONFIG.subgraphSeedOnly;
   CONFIG.subgraphSeedOnly = true;
   try {
+    const subscriptions: unknown[] = [];
+    const socket = { on: async (filter: unknown) => { subscriptions.push(filter); } } as any;
+    await tracker.startEventMonitoring(socket, () => {});
+    assert.ok(subscriptions.length > 0, "Graph-only startup subscribes to live Aave events");
     await assert.rejects(tracker.seed(), /complete, nonempty active borrower snapshot/);
     assert.equal(tracker.size, 1, "duplicates were collected only once");
     assert.equal(queries.length, 3);

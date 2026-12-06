@@ -886,7 +886,12 @@ async function main(): Promise<void> {
     getReadProvider,  // HTTP — feed resolution and price reads
   );
 
+  const seedProvider = provider;
+  if (CONFIG.subgraphSeedOnly) await tracker.startEventMonitoring(seedProvider, () => {});
   const { skipPrune } = await tracker.seed();
+  if (CONFIG.subgraphSeedOnly && (provider !== seedProvider || reconnecting)) {
+    throw new Error("Aave WebSocket disconnected during the Graph seed");
+  }
   logger.info(`Seed complete — watching ${tracker.size} positions`);
   if (tracker.size === 0) {
     logger.warn("Borrower seed is empty. Existing positions may be missed. Set BLOCKSCOUT_API_KEY or THEGRAPH_API_KEY, or use an RPC with historical logs.");
@@ -914,7 +919,7 @@ async function main(): Promise<void> {
       });
   }
 
-  await tracker.startEventMonitoring(provider, () => {});
+  if (!CONFIG.subgraphSeedOnly) await tracker.startEventMonitoring(provider, () => {});
 
   // Bug #12 fix: periodically prune the full borrower cache to prevent unbounded growth
   setInterval(() => {

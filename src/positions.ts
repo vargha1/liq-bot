@@ -1497,15 +1497,7 @@ export class PositionTracker {
       .catch(e => logger.warn(`Gap recovery refresh failed: ${e?.message ?? e}`));
   }
 
-  // `isReconnect` distinguishes a socket coming back from the initial startup
-  // call. It matters because the unrecovered-gap recovery below re-reads the
-  // active set, and at startup that set is the whole un-pruned seed (76k on this
-  // deployment) rather than the few hundred it settles at.
-  async startEventMonitoring(
-    wsProvider: ethers.WebSocketProvider,
-    onSubId: (id: string) => void,
-    isReconnect = false,
-  ): Promise<void> {
+  private async fillMissedEvents(isReconnect: boolean): Promise<void> {
     // ── Gap-fill: catch events missed during disconnect ───────────────────
     // Reads go over the HTTP read provider, not the WebSocket: this is a bulk
     // query, and the whole point of the WS/HTTP split is to keep subscription
@@ -1605,6 +1597,16 @@ export class PositionTracker {
         this.currentBlock = current;
       }
     } catch (e: any) { logger.warn(`Gap-fill failed: ${e.message}`); }
+  }
+
+  async startEventMonitoring(
+    wsProvider: ethers.WebSocketProvider,
+    onSubId: (id: string) => void,
+    isReconnect = false,
+  ): Promise<void> {
+    // Graph-only startup subscribes before the snapshot. There is no older
+    // startup range to replay through the node.
+    if (!CONFIG.subgraphSeedOnly || isReconnect) await this.fillMissedEvents(isReconnect);
 
     // ── Remove stale listeners from previous provider instance ────────────
     // This prevents duplicate handlers when reconnecting.
@@ -1641,6 +1643,7 @@ export class PositionTracker {
       await wsProvider.on(this.logFilter, this._onLog);
       logger.info("Subscribed to Aave logs via ethers provider.on()");
     } catch (e: any) {
+      if (CONFIG.subgraphSeedOnly && !isReconnect) throw e;
       logger.warn(`provider.on(logs) failed: ${e.message}`);
     }
 
