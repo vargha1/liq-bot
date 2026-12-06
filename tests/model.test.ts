@@ -92,6 +92,39 @@ test("evaluate does not judge bad debt when a collateral price is unknown", asyn
   assert.notEqual(r, "EVICT");
 });
 
+test("Graph-only seeding rejects an incomplete active positions snapshot", async t => {
+  const axios = require("axios") as typeof import("axios").default;
+  const { CONFIG } = await import("../src/config");
+  const { PositionTracker } = await import("../src/positions");
+  const { ReserveRegistry } = await import("../src/reserveState");
+  const getProvider = () => ({ getBlockNumber: async () => 101 }) as any;
+  const tracker = new PositionTracker(getProvider, new ReserveRegistry(getProvider));
+  const pages = Array.from({ length: 1_000 }, (_, i) => ({
+    id: String(i).padStart(4, "0"), account: { id: WETH },
+  }));
+  const queries: string[] = [];
+  t.mock.method(axios, "post", async (_url: string, { query }: { query: string }) => {
+    queries.push(query);
+    if (queries.length === 1) return { data: { data: { _meta: { block: { number: 100 }, hasIndexingErrors: false } } } };
+    if (queries.length === 2) return { data: { data: { positions: pages } } };
+    return { data: { errors: [{ message: "indexer unavailable" }] } };
+  });
+  const internals = tracker as any;
+  t.mock.method(internals, "trySubgraph", () => internals.trySubgraphViaPositions());
+  t.mock.method(internals, "scanEvents", () => assert.fail("historical on-chain scan was called"));
+  const previous = CONFIG.subgraphSeedOnly;
+  CONFIG.subgraphSeedOnly = true;
+  try {
+    await assert.rejects(tracker.seed(), /complete, nonempty active borrower snapshot/);
+    assert.equal(tracker.size, 1, "duplicates were collected only once");
+    assert.equal(queries.length, 3);
+    assert.match(queries[1]!, /block: \{ number: 100 \}/);
+    assert.match(queries[2]!, /block: \{ number: 100 \}.*id_gt: "0999"/);
+  } finally {
+    CONFIG.subgraphSeedOnly = previous;
+  }
+});
+
 // ── Candidate index: must select exactly what a full recomputation would ─────
 test("indexed candidate selection equals brute force", async () => {
   const { PositionTracker } = await import("../src/positions");

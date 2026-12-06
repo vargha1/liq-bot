@@ -962,15 +962,15 @@ export class PositionTracker {
   //
   // Returns { count, clean } where clean=true means every seeded address has
   // confirmed active debt (balance_gt: 0) so the caller can skip pruneStale().
-  private async trySubgraph(): Promise<{ count: number; clean: boolean }> {
+  private async trySubgraph(): Promise<{ count: number; clean: boolean; block?: number }> {
     if (!AAVE_SUBGRAPH_URL) {
       logger.warn("No THEGRAPH_API_KEY — skipping subgraph");
       return { count: 0, clean: false };
     }
     logger.info(`Subgraph: ${AAVE_SUBGRAPH_URL.replace(/api\/[^/]+\//, "api/***/")}`);
-    const probe = await this.probeSubgraphSchema();
+    const probe = CONFIG.subgraphSeedOnly ? "positions" : await this.probeSubgraphSchema();
     logger.info(`Subgraph schema: using "${probe}" entity`);
-    if (probe === "positions") return { count: await this.trySubgraphViaPositions(), clean: true  };
+    if (probe === "positions") return this.trySubgraphViaPositions();
     if (probe === "borrows")   return { count: await this.trySubgraphViaBorrows(),   clean: false };
     if (probe === "accounts")  return { count: await this.trySubgraphViaAccounts(),  clean: false };
     logger.warn("Subgraph: could not identify schema entity — falling back to on-chain scan");
@@ -1007,38 +1007,54 @@ export class PositionTracker {
   //   1. Zero dead addresses — no need for pruneStale() after this seed
   //   2. One account with N open borrow positions produces N rows but we only
   //      add the account address once (de-duplication via `seen` set)
-  //   3. Cursor pagination on position `id` (not account id) is stable even
-  //      when new positions are opened mid-pagination
+  //   3. Cursor pagination uses one indexed block for every page
   //   4. Minimal payload — only id + account.id, no market/balance fields we don't use
-  private async trySubgraphViaPositions(): Promise<number> {
+  private async trySubgraphViaPositions(): Promise<{ count: number; clean: boolean; block?: number }> {
     const seen = new Set<string>();
-    let lastId = "", page = 0;
-    while (true) {
-      const whereClause = lastId
-        ? `where: { side: BORROWER, balance_gt: "0", id_gt: "${lastId}" }`
-        : `where: { side: BORROWER, balance_gt: "0" }`;
-      const query = `{ positions(first: 1000, ${whereClause}, orderBy: id, orderDirection: asc) { id account { id } } }`;
-      try {
+    try {
+      const metaResponse = await axios.post(AAVE_SUBGRAPH_URL, {
+        query: "{ _meta { block { number } hasIndexingErrors } }",
+      }, { timeout: 10_000 });
+      const meta = metaResponse.data?.data?._meta;
+      const block = meta?.block?.number;
+      if (metaResponse.data?.errors?.length || !Number.isSafeInteger(block) || block <= 0 ||
+          meta.hasIndexingErrors !== false) {
+        throw new Error(metaResponse.data?.errors?.[0]?.message ?? "No healthy indexed block");
+      }
+
+      let lastId = "", page = 0;
+      while (true) {
+        const cursor = lastId ? `, id_gt: ${JSON.stringify(lastId)}` : "";
+        const query = `{ positions(first: 1000, block: { number: ${block} }, ` +
+          `where: { side: BORROWER, balance_gt: "0"${cursor} }, orderBy: id, orderDirection: asc) { id account { id } } }`;
         const resp = await axios.post(AAVE_SUBGRAPH_URL, { query }, { timeout: 20_000 });
-        if (resp.data?.errors?.length) {
-          logger.warn(`positions query error: ${resp.data.errors[0]?.message}`);
-          return seen.size;
-        }
-        const items: { id: string; account: { id: string } }[] = resp.data?.data?.positions ?? [];
+        if (resp.data?.errors?.length) throw new Error(resp.data.errors[0]?.message ?? "GraphQL positions query failed");
+        const items: { id: string; account: { id: string } }[] = resp.data?.data?.positions;
+        if (!Array.isArray(items)) throw new Error("Missing positions result");
         if (!items.length) break;
+        const nextId = items[items.length - 1]!.id;
+        if (typeof nextId !== "string" || nextId <= lastId) throw new Error("Positions cursor did not advance");
         for (const item of items) {
-          const addr = item.account?.id?.toLowerCase();
-          if (addr && !seen.has(addr)) { seen.add(addr); this.upsert(addr, "subgraph"); }
+          const addr = item.account?.id;
+          if (typeof addr !== "string" || !/^0x[0-9a-f]{40}$/i.test(addr)) {
+            throw new Error("Invalid subgraph borrower address");
+          }
+          const key = addr.toLowerCase();
+          if (!seen.has(key)) { seen.add(key); this.upsert(key, "subgraph"); }
         }
-        lastId = items[items.length - 1]!.id;
+        lastId = nextId;
         page++;
         if (page % 10 === 0) logger.info(`  Subgraph (positions): ${seen.size} active borrowers (page ${page})…`);
         if (items.length < 1000) break;
         await sleep(20);
-      } catch (e: any) { logger.warn(`Subgraph positions page failed: ${e.message}`); return seen.size; }
+      }
+      logger.info(`Subgraph done: ${seen.size} unique active borrowers at block ${block}`);
+      return { count: seen.size, clean: true, block };
+    } catch (e: any) {
+      const message = String(e?.message ?? e);
+      logger.warn(`Subgraph positions seed failed: ${CONFIG.thegraphApiKey ? message.replaceAll(CONFIG.thegraphApiKey, "[redacted]") : message}`);
+      return { count: seen.size, clean: false };
     }
-    logger.info(`Subgraph done: ${seen.size} unique active borrowers`);
-    return seen.size;
   }
 
   private async trySubgraphViaAccounts(): Promise<number> {
@@ -1325,8 +1341,8 @@ export class PositionTracker {
     this.lastEventBlock = latest;
     this.currentBlock   = latest;
 
-    const fullCache   = loadFullCache();
-    const activeCache = loadCache();
+    const fullCache   = CONFIG.subgraphSeedOnly ? null : loadFullCache();
+    const activeCache = fullCache ? loadCache() : null;
 
     if (fullCache) {
       // ── Fast restart path ───────────────────────────────────────────────
@@ -1386,10 +1402,15 @@ export class PositionTracker {
     }
 
     // ── First-run path (no cache on disk) ───────────────────────────────────
-    const { count: n, clean } = await this.trySubgraph();
+    const { count: n, clean, block } = await this.trySubgraph();
+    if (CONFIG.subgraphSeedOnly && (!clean || n === 0)) {
+      throw new Error("SUBGRAPH_SEED_ONLY requires a complete, nonempty active borrower snapshot from The Graph");
+    }
     if (n > 0) {
-      saveFullCache(latest, [...this.positions.keys()]);
-      saveCache(latest, [...this.positions.keys()], this.dormant);
+      const coveredThrough = block === undefined ? latest : BigInt(block);
+      this.lastEventBlock = coveredThrough;
+      saveFullCache(coveredThrough, [...this.positions.keys()]);
+      saveCache(coveredThrough, [...this.positions.keys()], this.dormant);
       if (clean) {
         logger.info(`Ready: ${this.positions.size} active borrowers from subgraph (skipping prune — data is clean)`);
       } else {

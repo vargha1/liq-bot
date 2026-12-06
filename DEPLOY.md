@@ -77,6 +77,9 @@ Set `RPC_URL` and `RPC_WS` for the selected chain. The default `DRY_RUN=true`
 logs candidates without a wallet key or deployment. Live execution requires
 `PRIVATE_KEY`, `CONTRACT_ADDRESS`, and `DRY_RUN=false`.
 
+Set `THEGRAPH_API_KEY` and `SUBGRAPH_SEED_ONLY=true` to require a complete
+active borrower snapshot from The Graph at startup.
+
 `chmod 600` matters — the file holds the key that controls your liquidator
 contract.
 

@@ -186,6 +186,7 @@ export const CONFIG = {
   logLevel:          opt("LOG_LEVEL", "info"),
   RPC_WS:            req("RPC_WS"),
   thegraphApiKey:    opt("THEGRAPH_API_KEY", ""),
+  subgraphSeedOnly:  opt("SUBGRAPH_SEED_ONLY", "false") === "true",
   // pollIntervalMs kept for diagnose.ts compatibility (not used in main WS loop)
   pollIntervalMs:    int("POLL_INTERVAL_MS", "3000"),
   // Bug #4 fix: flashloan premium is governance-configurable — was hardcoded to 0.05% (5 bps).
